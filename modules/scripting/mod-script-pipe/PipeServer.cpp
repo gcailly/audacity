@@ -12,36 +12,8 @@ extern "C" int DoSrvMore( char * pOut, size_t nMax );
 
 void PipeServer()
 {
-   HANDLE hPipeToSrv;
-   HANDLE hPipeFromSrv;
-
-   static const TCHAR pipeNameToSrv[] = _T("\\\\.\\pipe\\ToSrvPipe");
-
-   hPipeToSrv = CreateNamedPipe( 
-      pipeNameToSrv ,
-      PIPE_ACCESS_DUPLEX,
-      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-      PIPE_UNLIMITED_INSTANCES,
-      nBuff,
-      nBuff,
-      50,//Timeout - always send straight away.
-      NULL);
-   if( hPipeToSrv == INVALID_HANDLE_VALUE)
-      return;
-
-   static const TCHAR pipeNameFromSrv[] = __T("\\\\.\\pipe\\FromSrvPipe");
-
-   hPipeFromSrv = CreateNamedPipe( 
-      pipeNameFromSrv ,
-      PIPE_ACCESS_DUPLEX,
-      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-      PIPE_UNLIMITED_INSTANCES,
-      nBuff,
-      nBuff,
-      50,//Timeout - always send straight away.
-      NULL);
-   if( hPipeFromSrv == INVALID_HANDLE_VALUE)
-      return;
+   static const TCHAR pipeNameToSrv[]   = _T("\\\\.\\pipe\\ToSrvPipe");
+   static const TCHAR pipeNameFromSrv[] = _T("\\\\.\\pipe\\FromSrvPipe");
 
    BOOL bConnected;
    BOOL bSuccess;
@@ -50,60 +22,86 @@ void PipeServer()
    CHAR chRequest[ nBuff ];
    CHAR chResponse[ nBuff ];
 
-   int jj=0;
-
+   // Serve one client per iteration. Fresh CreateNamedPipe each cycle keeps
+   // the kernel state clean (no stuck "connected" handle if a previous session
+   // ended abnormally) while staying inside PipeServer() avoids the larger
+   // reconnect window the old code had by returning to its caller between
+   // clients — clients may still briefly see ERROR_FILE_NOT_FOUND but only
+   // for the microseconds between CloseHandle and the next CreateNamedPipe.
    for(;;)
    {
-      // open to (incoming) pipe first.  
+      HANDLE hPipeToSrv = CreateNamedPipe(
+         pipeNameToSrv,
+         PIPE_ACCESS_DUPLEX,
+         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+         PIPE_UNLIMITED_INSTANCES,
+         nBuff,
+         nBuff,
+         50,
+         NULL);
+      if( hPipeToSrv == INVALID_HANDLE_VALUE )
+         return;
+
+      HANDLE hPipeFromSrv = CreateNamedPipe(
+         pipeNameFromSrv,
+         PIPE_ACCESS_DUPLEX,
+         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+         PIPE_UNLIMITED_INSTANCES,
+         nBuff,
+         nBuff,
+         50,
+         NULL);
+      if( hPipeFromSrv == INVALID_HANDLE_VALUE )
+      {
+         CloseHandle( hPipeToSrv );
+         return;
+      }
+
       printf( "Obtaining pipe\n" );
-      bConnected = ConnectNamedPipe(hPipeToSrv, NULL) ? 
-         TRUE : (GetLastError()==ERROR_PIPE_CONNECTED );
+      bConnected = ConnectNamedPipe(hPipeToSrv, NULL) ?
+         TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
       printf( "Obtained to-srv %i\n", bConnected );
 
-      // open from (outgoing) pipe second.  This could block if there is no reader.
-      bConnected = ConnectNamedPipe(hPipeFromSrv, NULL) ? 
-         TRUE : (GetLastError()==ERROR_PIPE_CONNECTED );
-      printf( "Obtained from-srv %i\n", bConnected );
+      if( bConnected )
+      {
+         bConnected = ConnectNamedPipe(hPipeFromSrv, NULL) ?
+            TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+         printf( "Obtained from-srv %i\n", bConnected );
+      }
 
       if( bConnected )
       {
          for(;;)
          {
             printf( "About to read\n" );
-            bSuccess = ReadFile( hPipeToSrv, chRequest, nBuff, &cbBytesRead, NULL);
+            bSuccess = ReadFile( hPipeToSrv, chRequest, nBuff - 1, &cbBytesRead, NULL );
 
-            chRequest[ cbBytesRead] = '\0'; 
-
-            if( !bSuccess || cbBytesRead==0 )
+            if( !bSuccess || cbBytesRead == 0 )
                break;
+
+            chRequest[ cbBytesRead ] = '\0';
 
             printf( "Rxd %s\n", chRequest );
 
             DoSrv( chRequest );
-            jj++;
             while( true )
             {
                int nWritten = DoSrvMore( chResponse, nBuff );
                if( nWritten <= 1 )
                   break;
-               WriteFile( hPipeFromSrv, chResponse, nWritten-1, &cbBytesWritten, NULL);
+               WriteFile( hPipeFromSrv, chResponse, nWritten - 1, &cbBytesWritten, NULL );
             }
-            //FlushFileBuffers( hPipeFromSrv );
          }
+
          FlushFileBuffers( hPipeToSrv );
          DisconnectNamedPipe( hPipeToSrv );
          FlushFileBuffers( hPipeFromSrv );
          DisconnectNamedPipe( hPipeFromSrv );
-         break;
       }
-      else
-      {
-         CloseHandle( hPipeToSrv );
-         CloseHandle( hPipeFromSrv );
-      }
+
+      CloseHandle( hPipeToSrv );
+      CloseHandle( hPipeFromSrv );
    }
-   CloseHandle( hPipeToSrv );
-   CloseHandle( hPipeFromSrv );
 }
 
 #else
@@ -146,7 +144,7 @@ void PipeServer()
 //      return;
    }
 
-   // open to (incoming) pipe first.  
+   // open to (incoming) pipe first.
    toFifo = fopen(toFifoName, "r");
    if (toFifo == NULL)
    {
